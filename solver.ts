@@ -752,12 +752,21 @@ function localSearch(
   stepBudget: number,
   salt: number,
   mode = 0,
+  seedAssign?: Uint8Array,
+  seedLogits?: Float64Array,
+  baseGrid?: Uint8Array,
 ): LsOutcome {
   const { R, C } = ctx;
   const rand = mulberry32((puzzleSeed(p) ^ Math.imul(salt + 1, 0x9e3779b9)) >>> 0);
+  const effRoot = new Uint8Array(rootGrid);
+  if (baseGrid) {
+    for (let i = 0; i < effRoot.length; i++) {
+      if (baseGrid[i] !== UNKNOWN) effRoot[i] = baseGrid[i];
+    }
+  }
   const fixed = new Uint8Array(R * C);
-  for (let i = 0; i < rootGrid.length; i++) {
-    if (rootGrid[i] !== UNKNOWN) fixed[i] = 1;
+  for (let i = 0; i < effRoot.length; i++) {
+    if (effRoot[i] !== UNKNOWN) fixed[i] = 1;
   }
   const totalLines = R + C;
   const lineLen = (li: number): number => (li < R ? C : R);
@@ -776,62 +785,109 @@ function localSearch(
     costB.push(new Int32Array(cells));
   }
 
+  // Scratch active-state lists for buildTables (shared, rebuilt per call).
+  let maxS = 0;
+  for (let li = 0; li < totalLines; li++) {
+    const s = machineOf(li).nStates;
+    if (s > maxS) maxS = s;
+  }
+  const actT = new Int32Array((Math.max(R, C) + 1) * maxS);
+  const cntT = new Int32Array(Math.max(R, C) + 1);
+
   const buildTables = (li: number): void => {
     const m = machineOf(li);
     const S = m.nStates;
     const n = lineLen(li);
     const F = costF[li];
     const B = costB[li];
+    const nE = m.nextEmpty;
+    const nF = m.nextFilled;
+    const acc = m.accept;
+    const isRow = li < R;
+    const rowBase = li * C;
+    const colIdx = li - R;
     F.fill(INF_COST);
     B.fill(INF_COST);
     F[m.start] = 0;
+    cntT[0] = 1;
+    actT[0] = m.start;
     for (let i = 0; i < n; i++) {
-      const pos = posOf(li, i);
+      const pos = isRow ? rowBase + i : i * C + colIdx;
       const a = assign[pos];
       const fx = fixed[pos] === 1;
+      const allowE = !(fx && a === 1);
+      const allowF = !(fx && a === 0);
+      const cE = a === 1 ? 1 : 0;
+      const cF = a === 0 ? 1 : 0;
       const baseF = i * S;
       const nextF = (i + 1) * S;
-      for (let s = 0; s < S; s++) {
+      const actBase = i * maxS;
+      const nextActBase = (i + 1) * maxS;
+      let nc = 0;
+      for (let ai = 0; ai < cntT[i]; ai++) {
+        const s = actT[actBase + ai];
         const cur = F[baseF + s];
-        if (cur >= INF_COST) continue;
-        if (!(fx && a === 1)) {
-          const t = m.nextEmpty[s];
+        if (allowE) {
+          const t = nE[s];
           if (t >= 0) {
-            const c = cur + (a === 1 ? 1 : 0);
-            if (c < F[nextF + t]) F[nextF + t] = c;
+            const c = cur + cE;
+            if (c < F[nextF + t]) {
+              if (F[nextF + t] >= INF_COST) actT[nextActBase + nc++] = t;
+              F[nextF + t] = c;
+            }
           }
         }
-        if (!(fx && a === 0)) {
-          const t = m.nextFilled[s];
+        if (allowF) {
+          const t = nF[s];
           if (t >= 0) {
-            const c = cur + (a === 0 ? 1 : 0);
-            if (c < F[nextF + t]) F[nextF + t] = c;
+            const c = cur + cF;
+            if (c < F[nextF + t]) {
+              if (F[nextF + t] >= INF_COST) actT[nextActBase + nc++] = t;
+              F[nextF + t] = c;
+            }
           }
         }
       }
+      cntT[i + 1] = nc;
     }
     const lastB = n * S;
-    for (let s = 0; s < S; s++) if (m.accept[s]) B[lastB + s] = 0;
+    const lastActBase = n * maxS;
+    for (let ai = 0; ai < cntT[n]; ai++) {
+      const s = actT[lastActBase + ai];
+      if (acc[s]) B[lastB + s] = 0;
+    }
     for (let i = n - 1; i >= 0; i--) {
-      const pos = posOf(li, i);
+      const pos = isRow ? rowBase + i : i * C + colIdx;
       const a = assign[pos];
       const fx = fixed[pos] === 1;
+      const allowE = !(fx && a === 1);
+      const allowF = !(fx && a === 0);
+      const cE = a === 1 ? 1 : 0;
+      const cF = a === 0 ? 1 : 0;
       const baseB = i * S;
       const nextB = (i + 1) * S;
-      for (let s = 0; s < S; s++) {
+      const actBase = i * maxS;
+      for (let ai = 0; ai < cntT[i]; ai++) {
+        const s = actT[actBase + ai];
         let best = INF_COST;
-        if (!(fx && a === 1)) {
-          const t = m.nextEmpty[s];
-          if (t >= 0 && B[nextB + t] < INF_COST) {
-            const c = B[nextB + t] + (a === 1 ? 1 : 0);
-            if (c < best) best = c;
+        if (allowE) {
+          const t = nE[s];
+          if (t >= 0) {
+            const bv = B[nextB + t];
+            if (bv < INF_COST) {
+              const c = bv + cE;
+              if (c < best) best = c;
+            }
           }
         }
-        if (!(fx && a === 0)) {
-          const t = m.nextFilled[s];
-          if (t >= 0 && B[nextB + t] < INF_COST) {
-            const c = B[nextB + t] + (a === 0 ? 1 : 0);
-            if (c < best) best = c;
+        if (allowF) {
+          const t = nF[s];
+          if (t >= 0) {
+            const bv = B[nextB + t];
+            if (bv < INF_COST) {
+              const c = bv + cF;
+              if (c < best) best = c;
+            }
           }
         }
         B[baseB + s] = best;
@@ -891,7 +947,7 @@ function localSearch(
     const view = new Uint8Array(n);
     for (let i = 0; i < n; i++) {
       const pos = posOf(li, i);
-      view[i] = fixed[pos] ? rootGrid[pos] : UNKNOWN;
+      view[i] = fixed[pos] ? effRoot[pos] : UNKNOWN;
     }
     analyzeLine(view, m, ctx.fwd, ctx.bwd, ctx.activeF, ctx.activeB);
     let s = m.start;
@@ -926,7 +982,19 @@ function localSearch(
   };
 
   let restarts = 0;
+  let seedUsed = false;
   const initAssign = (): void => {
+    if (seedAssign && !seedUsed) {
+      seedUsed = true;
+      assign.set(seedAssign);
+      restarts++;
+      total = 0;
+      for (let li = 0; li < totalLines; li++) {
+        buildTables(li);
+        total += costs[li];
+      }
+      return;
+    }
     // Alternate row-legal and column-legal starts across restarts.
     if (restarts % 2 === 0) {
       for (let r = 0; r < R; r++) sampleLine(r);
@@ -955,7 +1023,7 @@ function localSearch(
   // its cost delta under value v is forcedCost(...) - costs[perp], and
   // the placement DP over those weights is exact steepest descent over
   // all legal placements of the line. Returns the total delta.
-  const repairLine = (li: number): number => {
+  const repairLine = (li: number, noise = 0.6, wts?: Float64Array): number => {
     const m = machineOf(li);
     const S = m.nStates;
     const n = lineLen(li);
@@ -964,8 +1032,9 @@ function localSearch(
     for (let i = 0; i < n; i++) {
       const perp = li < R ? R + i : i;
       const perpPos = li < R ? li : li - R;
-      w0[i] = forcedCost(perp, perpPos, 0) - costs[perp] + rand() * 0.6;
-      w1[i] = forcedCost(perp, perpPos, 1) - costs[perp] + rand() * 0.6;
+      const wgt = wts ? wts[perp] : 1;
+      w0[i] = wgt * (forcedCost(perp, perpPos, 0) - costs[perp]) + rand() * noise;
+      w1[i] = wgt * (forcedCost(perp, perpPos, 1) - costs[perp]) + rand() * noise;
     }
     const dp = new Float64Array((n + 1) * S).fill(Infinity);
     const back = new Int32Array((n + 1) * S).fill(-1);
@@ -1116,6 +1185,1404 @@ function localSearch(
       }
     }
   }
+  // ---- BP machinery (shared by modes 6 and 10) ----
+    const rowMsg = new Float64Array(R * C); // P(x=1) from row factor
+    const colMsg = new Float64Array(R * C); // P(x=1) from column factor
+    const maxN = Math.max(R, C);
+    const F = new Float64Array((maxN + 1) * 512);
+    const B = new Float64Array((maxN + 1) * 512);
+    const w1buf = new Float64Array(maxN);
+    const bpFixed = new Uint8Array(R * C);
+    const priorLogit = new Float64Array(R * C);
+    let usePrior = false;
+    const belief = new Float64Array(R * C);
+    const lineDirty = new Uint8Array(totalLines);
+    const votes1 = new Int32Array(R * C); // cross-restart consensus votes
+    let voteN = 0;
+    // Update messages of one line factor. Returns max message change,
+    // or -1 on contradiction (zero-mass line under fixed cells).
+    // Active-state lists keep the DP off unreachable states and avoid
+    // full-array zeroing.
+    const actFlat = new Int32Array((maxN + 1) * 512);
+    const actCnt = new Int32Array(maxN + 1);
+    const seenStamp = new Int32Array(512);
+    let stampGen = 0;
+    const updateLine = (li: number): number => {
+      const m = machineOf(li);
+      const S = m.nStates;
+      const n = lineLen(li);
+      const isRow = li < R;
+      for (let i = 0; i < n; i++) {
+        const pos = posOf(li, i);
+        if (bpFixed[pos] !== UNKNOWN) {
+          w1buf[i] = bpFixed[pos] === FILLED ? 1 : 0;
+        } else if (usePrior) {
+          const om1 = isRow ? colMsg[pos] : rowMsg[pos];
+          const e = Math.exp(priorLogit[pos]);
+          const num = om1 * e;
+          w1buf[i] = num / (num + (1 - om1));
+        } else {
+          w1buf[i] = isRow ? colMsg[pos] : rowMsg[pos];
+        }
+      }
+      stampGen++;
+      actCnt[0] = 1;
+      actFlat[0] = m.start;
+      F[m.start] = 1;
+      let contradiction = false;
+      for (let i = 0; i < n && !contradiction; i++) {
+        const wi = w1buf[i];
+        const base = i * S;
+        const nextBase = (i + 1) * S;
+        const actBase = (i + 1) * 512;
+        let cnt = 0;
+        const stamp = stampGen * 1024 + i + 1;
+        for (let ai = 0; ai < actCnt[i]; ai++) {
+          const s = actFlat[i * 512 + ai];
+          const cur = F[base + s];
+          if (cur === 0) continue;
+          const te = m.nextEmpty[s];
+          if (te >= 0) {
+            if (seenStamp[te] !== stamp) {
+              seenStamp[te] = stamp;
+              actFlat[actBase + cnt++] = te;
+            }
+            F[nextBase + te] += cur * (1 - wi);
+          }
+          const tf = m.nextFilled[s];
+          if (tf >= 0) {
+            if (seenStamp[tf] !== stamp) {
+              seenStamp[tf] = stamp;
+              actFlat[actBase + cnt++] = tf;
+            }
+            F[nextBase + tf] += cur * wi;
+          }
+        }
+        actCnt[i + 1] = cnt;
+        let sum = 0;
+        for (let ai = 0; ai < cnt; ai++) sum += F[nextBase + actFlat[actBase + ai]];
+        if (sum === 0) {
+          contradiction = true;
+          break;
+        }
+        for (let ai = 0; ai < cnt; ai++) F[nextBase + actFlat[actBase + ai]] /= sum;
+      }
+      let maxChange = 0;
+      if (!contradiction) {
+        for (let ai = 0; ai < actCnt[n]; ai++) {
+          const s = actFlat[n * 512 + ai];
+          B[n * S + s] = m.accept[s] ? 1 : 0;
+        }
+        for (let i = n - 1; i >= 0 && !contradiction; i--) {
+          const wi = w1buf[i];
+          const base = i * S;
+          const nextBase = (i + 1) * S;
+          let sum = 0;
+          for (let ai = 0; ai < actCnt[i]; ai++) {
+            const s = actFlat[i * 512 + ai];
+            let v = 0;
+            const te = m.nextEmpty[s];
+            if (te >= 0) v += (1 - wi) * B[nextBase + te];
+            const tf = m.nextFilled[s];
+            if (tf >= 0) v += wi * B[nextBase + tf];
+            B[base + s] = v;
+            sum += v;
+          }
+          if (sum === 0) {
+            contradiction = true;
+            break;
+          }
+          for (let ai = 0; ai < actCnt[i]; ai++) B[base + actFlat[i * 512 + ai]] /= sum;
+        }
+      }
+      if (!contradiction) {
+        for (let i = 0; i < n; i++) {
+          const pos = posOf(li, i);
+          if (bpFixed[pos] !== UNKNOWN) continue;
+          let m0 = 0;
+          let m1 = 0;
+          const base = i * S;
+          const nextBase = (i + 1) * S;
+          for (let ai = 0; ai < actCnt[i]; ai++) {
+            const s = actFlat[i * 512 + ai];
+            const f = F[base + s];
+            if (f === 0) continue;
+            const te = m.nextEmpty[s];
+            if (te >= 0) m0 += f * B[nextBase + te];
+            const tf = m.nextFilled[s];
+            if (tf >= 0) m1 += f * B[nextBase + tf];
+          }
+          const tot = m0 + m1;
+          if (tot === 0) {
+            contradiction = true;
+            break;
+          }
+          const msg = m1 / tot;
+          const old = isRow ? rowMsg[pos] : colMsg[pos];
+          const damped = 0.5 * old + 0.5 * msg;
+          const change = Math.abs(damped - old);
+          if (change > maxChange) maxChange = change;
+          if (change > 1e-3) {
+            if (isRow) rowMsg[pos] = damped;
+            else colMsg[pos] = damped;
+            lineDirty[isRow ? R + i : i] = 1;
+          }
+        }
+      }
+      // Reset DP entries written above.
+      for (let i = 0; i <= n; i++) {
+        const base = i * S;
+        for (let ai = 0; ai < actCnt[i]; ai++) {
+          const s = actFlat[i * 512 + ai];
+          F[base + s] = 0;
+          B[base + s] = 0;
+        }
+        actCnt[i] = 0;
+      }
+      return contradiction ? -1 : maxChange;
+    };
+    let bpLimit = stepBudget;
+    const runBp = (maxSweeps = 200): boolean => {
+      // Returns false on contradiction.
+      for (let sweep = 0; sweep < maxSweeps; sweep++) {
+        let anyDirty = false;
+        const order: number[] = [];
+        for (let li = 0; li < totalLines; li++) if (lineDirty[li]) order.push(li);
+        for (let i = order.length - 1; i > 0; i--) {
+          const j = Math.floor(rand() * (i + 1));
+          const tmp = order[i];
+          order[i] = order[j];
+          order[j] = tmp;
+        }
+        for (const li of order) {
+          if (!lineDirty[li]) continue;
+          anyDirty = true;
+          lineDirty[li] = 0;
+          if (updateLine(li) < 0) return false;
+          steps++;
+          ctx.nodes++;
+          if (steps >= bpLimit) return true;
+        }
+        if (!anyDirty) return true;
+      }
+      return true;
+    };
+    const markDirtyFromChanges = (before: Uint8Array): void => {
+      for (let pos = 0; pos < R * C; pos++) {
+        if (bpFixed[pos] !== before[pos]) {
+          lineDirty[Math.floor(pos / C)] = 1;
+          lineDirty[R + (pos % C)] = 1;
+        }
+      }
+    };
+    // BP-guided exact DFS: propagate, run warm BP, branch on the
+    // most-biased unknown cell (belief direction first). Returns the
+    // solved grid, or null with `exhausted` distinguishing proof of
+    // unsat from cap exhaustion.
+    let bpDfsExhausted = false;
+    const bpDfs = (capSteps: number): Uint8Array | null => {
+      const startSteps = steps;
+      const savedLimit = bpLimit;
+      bpLimit = startSteps + capSteps;
+      bpDfsExhausted = true;
+      const rec = (
+        grid: Uint8Array,
+        parent: Uint8Array,
+        msgR: Float64Array,
+        msgC: Float64Array,
+        seeds: number[],
+        depth = 0,
+      ): Uint8Array | null => {
+        if (steps - startSteps >= capSteps) {
+          bpDfsExhausted = false;
+          return null;
+        }
+        steps++;
+        ctx.nodes++;
+        const g = new Uint8Array(grid);
+        if (!propagate(ctx, g, seeds)) return null;
+        if (countDetermined(g) === R * C) return g;
+        bpFixed.set(g);
+        rowMsg.set(msgR);
+        colMsg.set(msgC);
+        markDirtyFromChanges(parent);
+        if (!runBp(14)) return null;
+        let bestPos = -1;
+        let bestBias = -1;
+        let bestVal = FILLED;
+        for (let pos = 0; pos < R * C; pos++) {
+          if (g[pos] !== UNKNOWN) continue;
+          const a = rowMsg[pos] * colMsg[pos];
+          const b = (1 - rowMsg[pos]) * (1 - colMsg[pos]);
+          const bel = a + b === 0 ? 0.5 : a / (a + b);
+          const bias = Math.abs(bel - 0.5);
+          if (bias > bestBias) {
+            bestBias = bias;
+            bestPos = pos;
+            bestVal = bel > 0.5 ? FILLED : EMPTY;
+          }
+        }
+        if (bestPos < 0) return g;
+        const mR = new Float64Array(rowMsg);
+        const mC = new Float64Array(colMsg);
+        const r = Math.floor(bestPos / C);
+        const c = bestPos % C;
+        for (const v of [bestVal, bestVal === FILLED ? EMPTY : FILLED]) {
+          const g2 = new Uint8Array(g);
+          g2[bestPos] = v;
+          const res = rec(g2, g, mR, mC, [r, R + c], depth + 1);
+          if (res) return res;
+          if (steps - startSteps >= capSteps) {
+            bpDfsExhausted = false;
+            return null;
+          }
+        }
+        return null;
+      };
+      const res = rec(
+        new Uint8Array(bpFixed),
+        new Uint8Array(bpFixed),
+        new Float64Array(rowMsg),
+        new Float64Array(colMsg),
+        allSeeds(ctx),
+      );
+      bpLimit = savedLimit;
+      return res;
+    };
+
+  // ---- Mode 6: belief-propagation guided decimation with backtracking ----
+  // Factor graph: cells are variables, each row/column line automaton
+  // is a factor; every cell sits in exactly two factors, so messages
+  // alternate row<->column. Line factor marginals come from a
+  // sum-product forward-backward DP over the line machine. BP runs with
+  // dirty-line scheduling (a line re-updates only when an incoming
+  // message moved). Decimation fixes batches of the most biased cells
+  // as decisions on a stack; contradiction backtracks to the latest
+  // unflipped decision and flips its first cell (BP-guided DPLL), with
+  // messages kept warm. A DFS finish closes the remainder.
+  if (mode === 6 || mode === 14) {
+    interface Decision {
+      snapshot: Uint8Array; // bpFixed before this decision
+      firstPos: number;
+      firstVal: number;
+      flipped: boolean;
+    }
+    let solvedGrid: Uint8Array | null = null;
+    let restarts6 = 0;
+    while (!solvedGrid && steps < stepBudget) {
+      restarts6++;
+      bpFixed.set(effRoot);
+      const noiseAmp = 0.04 + (restarts6 % 4) * 0.03;
+      for (let i = 0; i < R * C; i++) {
+        const noise = (rand() - 0.5) * noiseAmp;
+        rowMsg[i] = 0.5 + noise;
+        colMsg[i] = 0.5 - noise;
+      }
+      lineDirty.fill(1);
+      bpLimit = Math.min(
+        stepBudget,
+        steps + Math.max(25000, Math.floor(stepBudget * (restarts6 <= 1 ? 0.75 : 0.4))),
+      );
+      const stack: Decision[] = [];
+      let contradiction = false;
+      let guard = 0;
+      let dfsTimeouts = 0;
+      while (!solvedGrid && steps < bpLimit) {
+        guard++;
+        if (guard > 4000) break;
+        if (contradiction) {
+          // Backtrack to latest unflipped decision.
+          let restored = false;
+          while (stack.length > 0) {
+            const d = stack[stack.length - 1];
+            if (!d.flipped) {
+              d.flipped = true;
+              const beforeFlip = new Uint8Array(bpFixed);
+              bpFixed.set(d.snapshot);
+              bpFixed[d.firstPos] = d.firstVal === FILLED ? EMPTY : FILLED;
+              if (propagate(ctx, bpFixed, allSeeds(ctx))) {
+                restored = true;
+              }
+              markDirtyFromChanges(beforeFlip);
+              break;
+            }
+            stack.pop();
+          }
+          contradiction = false;
+          if (!restored) {
+            if (stack.length === 0) break; // restart with new noise
+            continue;
+          }
+          if (countDetermined(bpFixed) === R * C) {
+            solvedGrid = new Uint8Array(bpFixed);
+            break;
+          }
+          continue;
+        }
+        if (!runBp()) {
+          contradiction = true;
+          continue;
+        }
+        // Beliefs.
+        let unknownCount = 0;
+        const cand: { pos: number; bias: number }[] = [];
+        for (let pos = 0; pos < R * C; pos++) {
+          if (bpFixed[pos] !== UNKNOWN) continue;
+          unknownCount++;
+          const a = rowMsg[pos] * colMsg[pos];
+          const b = (1 - rowMsg[pos]) * (1 - colMsg[pos]);
+          const bel = a + b === 0 ? 0.5 : a / (a + b);
+          belief[pos] = bel;
+          cand.push({ pos, bias: Math.abs(bel - 0.5) });
+        }
+        if (unknownCount === 0) {
+          solvedGrid = new Uint8Array(bpFixed);
+          break;
+        }
+        cand.sort((x, y) => y.bias - x.bias || x.pos - y.pos);
+        const remainingFrac = unknownCount / (R * C);
+        // Exact finish when very few cells remain.
+        if (unknownCount <= 90) {
+          const cap = Math.min(25000, Math.max(2000, stepBudget - steps));
+          const savedBudget = ctx.nodeBudget;
+          const startNodes = ctx.nodes;
+          ctx.nodeBudget = startNodes + cap;
+          ctx.attempt = salt + stack.length;
+          const res = search(ctx, new Uint8Array(bpFixed), allSeeds(ctx));
+          ctx.nodeBudget = savedBudget;
+          steps += ctx.nodes - startNodes;
+          if (res) {
+            solvedGrid = res;
+            break;
+          }
+          if (ctx.nodes - startNodes < cap) {
+            contradiction = true;
+            continue;
+          }
+          const cd = cand[0];
+          const snapshot = new Uint8Array(bpFixed);
+          bpFixed[cd.pos] = belief[cd.pos] > 0.5 ? FILLED : EMPTY;
+          stack.push({ snapshot, firstPos: cd.pos, firstVal: bpFixed[cd.pos], flipped: false });
+          if (!propagate(ctx, bpFixed, allSeeds(ctx))) contradiction = true;
+          markDirtyFromChanges(snapshot);
+          continue;
+        }
+        // BP-guided DFS finish once few cells remain and BP is unsure;
+        // confident beliefs keep decimating in batches instead.
+        if (remainingFrac < 0.4 && cand[0].bias < 0.35) {
+          const res = bpDfs(Math.min(35000, Math.max(1000, bpLimit - steps)));
+          if (res) {
+            solvedGrid = res;
+            break;
+          }
+          if (bpDfsExhausted) {
+            contradiction = true;
+            continue;
+          }
+          // Cap hit: single-cell decision, then decimation continues.
+          const cd = cand[0];
+          const snapshot = new Uint8Array(bpFixed);
+          bpFixed[cd.pos] = belief[cd.pos] > 0.5 ? FILLED : EMPTY;
+          stack.push({ snapshot, firstPos: cd.pos, firstVal: bpFixed[cd.pos], flipped: false });
+          if (!propagate(ctx, bpFixed, allSeeds(ctx))) contradiction = true;
+          markDirtyFromChanges(snapshot);
+          continue;
+        }
+        // Decimation batch decision.
+        const maxBatch = Math.max(1, Math.floor(R * C * 0.04));
+        const snapshot = new Uint8Array(bpFixed);
+        let firstPos = -1;
+        let firstVal = 0;
+        let fixedNow = 0;
+        const biasThresh = 0.4 + (restarts6 % 3) * 0.03;
+        for (const cd of cand) {
+          if (fixedNow >= maxBatch) break;
+          if (cd.bias < biasThresh && fixedNow >= 1) break;
+          const v = belief[cd.pos] > 0.5 ? FILLED : EMPTY;
+          bpFixed[cd.pos] = v;
+          if (firstPos < 0) {
+            firstPos = cd.pos;
+            firstVal = v;
+          }
+          fixedNow++;
+        }
+        stack.push({ snapshot, firstPos, firstVal, flipped: false });
+        if (!propagate(ctx, bpFixed, allSeeds(ctx))) {
+          contradiction = true;
+          continue;
+        }
+        if (countDetermined(bpFixed) === R * C) {
+          solvedGrid = new Uint8Array(bpFixed);
+          break;
+        }
+        markDirtyFromChanges(snapshot);
+      }
+      if (solvedGrid) break;
+      // Per-restart fallback: BP rounding + repair sweeps gives a
+      // low-cost assignment; polish it with exact free-set DFS
+      // (free the k highest-cost lines, grow k on unsat/timeout).
+      const rebuildAll6 = (): void => {
+        total = 0;
+        for (let li = 0; li < totalLines; li++) {
+          buildTables(li);
+          total += costs[li];
+        }
+      };
+      for (let pos = 0; pos < R * C; pos++) {
+        if (bpFixed[pos] !== UNKNOWN) {
+          assign[pos] = bpFixed[pos] === FILLED ? 1 : 0;
+        } else {
+          const a = rowMsg[pos] * colMsg[pos];
+          const b = (1 - rowMsg[pos]) * (1 - colMsg[pos]);
+          assign[pos] = a >= b ? 1 : 0;
+        }
+      }
+      rebuildAll6();
+      for (let sweep = 0; sweep < 3 && total > 0; sweep++) {
+        for (let r = 0; r < R; r++) if (costs[r] > 0) repairLine(r, 0.1);
+        for (let c = 0; c < C; c++) if (costs[R + c] > 0) repairLine(R + c, 0.1);
+      }
+      if (total < bestTotal) {
+        bestTotal = total;
+        bestAssign = new Uint8Array(assign);
+      }
+      voteN++;
+      for (let pos = 0; pos < R * C; pos++) if (assign[pos] === 1) votes1[pos]++;
+      const polishEnd = Math.min(stepBudget, steps + (bestTotal <= 30 ? 45000 : bestTotal <= 40 ? 18000 : 10000));
+      if (bestTotal > 0 && bestTotal <= 16 && steps < polishEnd) {
+        // Flip-DFS: exact search over flip combinations. Branch on a
+        // violated line's candidate flips (cached per line version);
+        // a cell flips at most once per path.
+        assign.set(bestAssign);
+        rebuildAll6();
+        const startTotal = total;
+        let flipCalls = 0;
+        const lineVer = new Int32Array(totalLines);
+        const candCache: { ver: number; flips: { pos: number; d: number }[] }[] = [];
+        for (let li = 0; li < totalLines; li++) candCache.push({ ver: -1, flips: [] });
+        const getCands = (li: number): { pos: number; d: number }[] => {
+          const cache = candCache[li];
+          if (cache.ver === lineVer[li]) return cache.flips;
+          const flips: { pos: number; d: number }[] = [];
+          const n = lineLen(li);
+          for (let i = 0; i < n; i++) {
+            const pos = posOf(li, i);
+            if (fixed[pos]) continue;
+            const v = 1 - assign[pos];
+            const ld = forcedCost(li, i, v) - costs[li];
+            const d = flipDelta(Math.floor(pos / C), pos % C);
+            if (ld <= 0 || (ld === 1 && d <= 1)) flips.push({ pos, d });
+          }
+          flips.sort((a, b) => a.d - b.d || a.pos - b.pos);
+          cache.ver = lineVer[li];
+          cache.flips = flips;
+          return flips;
+        };
+        const flippedSet = new Set<number>();
+        const flipDfs = (depth: number): boolean => {
+          if (total === 0) return true;
+          if (depth >= 12 || steps >= polishEnd || flipCalls > 80000) return false;
+          flipCalls++;
+          steps += 3;
+          ctx.nodes += 3;
+          let pickLi = -1;
+          let pickFlips: { pos: number; d: number }[] = [];
+          for (let li = 0; li < totalLines; li++) {
+            if (costs[li] <= 0) continue;
+            const flips = getCands(li).filter((f) => !flippedSet.has(f.pos));
+            if (flips.length === 0) continue;
+            if (pickLi < 0 || flips.length < pickFlips.length) {
+              pickLi = li;
+              pickFlips = flips;
+              if (flips.length <= 2) break;
+            }
+          }
+          if (pickLi < 0) return false;
+          for (const fl of pickFlips) {
+            const r = Math.floor(fl.pos / C);
+            const c = fl.pos % C;
+            applyFlip(r, c);
+            lineVer[r]++;
+            lineVer[R + c]++;
+            flippedSet.add(fl.pos);
+            if (total <= startTotal + 3 && flipDfs(depth + 1)) return true;
+            flippedSet.delete(fl.pos);
+            applyFlip(r, c);
+            lineVer[r]++;
+            lineVer[R + c]++;
+            if (steps >= polishEnd || flipCalls > 80000) return false;
+          }
+          return false;
+        };
+        if (flipDfs(0)) {
+          bestTotal = 0;
+          bestAssign = new Uint8Array(assign);
+          const g = new Uint8Array(R * C);
+          for (let i = 0; i < R * C; i++) g[i] = bestAssign[i] === 1 ? FILLED : EMPTY;
+          solvedGrid = g;
+        }
+      }
+      if (!solvedGrid && bestTotal > 0 && bestTotal <= 30 && steps < polishEnd) {
+        // Endgame: free the violated lines of the best assignment and
+        // solve exactly; grow the free set on unsat/timeout.
+        assign.set(bestAssign);
+        rebuildAll6();
+        const violated: number[] = [];
+        for (let li = 0; li < totalLines; li++) if (costs[li] > 0) violated.push(li);
+        const lineOrderE: number[] = [];
+        for (let li = 0; li < totalLines; li++) lineOrderE.push(li);
+        lineOrderE.sort((a, b) => costs[b] - costs[a] || a - b);
+        const ks = [violated.length, violated.length + 6, 16, 24, 36, 52];
+        for (const k of ks) {
+          if (solvedGrid || steps >= polishEnd) break;
+          const freeSet = new Set(lineOrderE.slice(0, Math.max(k, violated.length)));
+          const grid = new Uint8Array(R * C);
+          for (let pos = 0; pos < R * C; pos++) {
+            grid[pos] = bestAssign[pos] === 1 ? FILLED : EMPTY;
+          }
+          for (const li of freeSet) {
+            const n = lineLen(li);
+            for (let i = 0; i < n; i++) {
+              const pos = posOf(li, i);
+              if (!fixed[pos]) grid[pos] = UNKNOWN;
+            }
+          }
+          const cap = Math.min(30000, Math.max(1000, polishEnd - steps));
+          const savedBudget = ctx.nodeBudget;
+          const startNodes = ctx.nodes;
+          ctx.nodeBudget = startNodes + cap;
+          ctx.attempt = salt + restarts6 * 11 + k;
+          const res = search(ctx, grid, allSeeds(ctx));
+          ctx.nodeBudget = savedBudget;
+          steps += ctx.nodes - startNodes;
+          if (res) {
+            solvedGrid = res;
+            break;
+          }
+        }
+      }
+      if (!solvedGrid && bestTotal > 0 && bestTotal <= 200 && steps < polishEnd) {
+        // LS descent polish from the BP assignment: steepest flips in
+        // violated lines + exact repairs, with kicks on stagnation.
+        const lsPolish = (stepCap: number): void => {
+          assign.set(bestAssign);
+          rebuildAll6();
+          let stagnate = 0;
+          let kicks = 0;
+          while (total > 0 && steps < stepCap && kicks <= 6) {
+            let bestPos = -1;
+            let bestDelta = Infinity;
+            let ties = 0;
+            for (let li = 0; li < totalLines; li++) {
+              if (costs[li] <= 0) continue;
+              const n = lineLen(li);
+              for (let i = 0; i < n; i++) {
+                const pos = posOf(li, i);
+                if (fixed[pos]) continue;
+                const d = flipDelta(Math.floor(pos / C), pos % C);
+                if (d < bestDelta) {
+                  bestDelta = d;
+                  bestPos = pos;
+                  ties = 1;
+                } else if (d === bestDelta) {
+                  ties++;
+                  if (rand() < 1 / ties) bestPos = pos;
+                }
+              }
+            }
+            steps++;
+            ctx.nodes++;
+            if (bestPos >= 0 && bestDelta < 0) {
+              applyFlip(Math.floor(bestPos / C), bestPos % C);
+            } else {
+              let worstLi = -1;
+              let worstCost = 0;
+              for (let li = 0; li < totalLines; li++) {
+                if (costs[li] > worstCost) {
+                  worstCost = costs[li];
+                  worstLi = li;
+                }
+              }
+              if (worstLi < 0) break;
+              repairLine(worstLi, 0.25);
+              steps += 8;
+              ctx.nodes += 8;
+            }
+            if (total < bestTotal) {
+              bestTotal = total;
+              bestAssign = new Uint8Array(assign);
+              stagnate = 0;
+            } else {
+              stagnate++;
+            }
+            if (stagnate >= 700 && total > 0) {
+              kicks++;
+              stagnate = 0;
+              assign.set(bestAssign);
+              rebuildAll6();
+              for (let r = 0; r < R; r++) if (costs[r] > 0) { repairLine(r, 1.1); steps += 8; ctx.nodes += 8; }
+              for (let c = 0; c < C; c++) if (costs[R + c] > 0) { repairLine(R + c, 1.1); steps += 8; ctx.nodes += 8; }
+              const flips = 3 + Math.floor(rand() * 8);
+              for (let f = 0; f < flips; f++) {
+                const pos = Math.floor(rand() * assign.length);
+                if (!fixed[pos]) applyFlip(Math.floor(pos / C), pos % C);
+              }
+              if (total < bestTotal) {
+                bestTotal = total;
+                bestAssign = new Uint8Array(assign);
+              }
+            }
+          }
+          if (total === 0) {
+            bestTotal = 0;
+            bestAssign = new Uint8Array(assign);
+          }
+        };
+        if (bestTotal > 0 && steps < polishEnd) {
+          // Fixed-LS: hold BP-decimated cells fixed, descend on the
+          // rest; then progressively unfix violated lines.
+          const savedFixed = new Uint8Array(fixed);
+          for (let pos = 0; pos < R * C; pos++) {
+            if (bpFixed[pos] !== UNKNOWN) fixed[pos] = 1;
+          }
+          lsPolish(Math.min(polishEnd, steps + 5000));
+          for (const k of [8, 16, 24, 32, 48]) {
+            if (bestTotal === 0 || steps >= polishEnd) break;
+            assign.set(bestAssign);
+            rebuildAll6();
+            const order: number[] = [];
+            for (let li = 0; li < totalLines; li++) if (costs[li] > 0) order.push(li);
+            order.sort((a, b) => costs[b] - costs[a] || a - b);
+            for (const li of order.slice(0, k)) {
+              const n = lineLen(li);
+              for (let i = 0; i < n; i++) fixed[posOf(li, i)] = savedFixed[posOf(li, i)];
+            }
+            lsPolish(Math.min(polishEnd, steps + 4000));
+          }
+          fixed.set(savedFixed);
+        }
+        if (bestTotal > 0 && steps < polishEnd) {
+          lsPolish(polishEnd);
+        }
+        if (bestTotal > 0 && steps < polishEnd) {
+          // SA polish seeded at the best assignment, BP-decimated
+          // cells held fixed: traverses barriers descent cannot.
+          const savedFixed2 = new Uint8Array(fixed);
+          for (let pos = 0; pos < R * C; pos++) {
+            if (bpFixed[pos] !== UNKNOWN) fixed[pos] = 1;
+          }
+          assign.set(bestAssign);
+          rebuildAll6();
+          const saStart = steps;
+          const saCap = polishEnd;
+          let sinceImp = 0;
+          while (total > 0 && steps < saCap) {
+            const frac = (steps - saStart) / Math.max(1, saCap - saStart);
+            const T = 1.4 * Math.pow(0.04 / 1.4, frac);
+            const mv = rand();
+            if (mv < 0.1) {
+              let worstLi = -1;
+              let worstCost = 0;
+              for (let li = 0; li < totalLines; li++) {
+                if (costs[li] > worstCost) {
+                  worstCost = costs[li];
+                  worstLi = li;
+                }
+              }
+              if (worstLi < 0) break;
+              repairLine(worstLi, 0.3);
+              steps += 8;
+              ctx.nodes += 8;
+            } else if (mv < 0.4) {
+              let sum = 0;
+              for (let li = 0; li < totalLines; li++) sum += costs[li];
+              if (sum <= 0) break;
+              let x = rand() * sum;
+              let li = -1;
+              for (let k = 0; k < totalLines; k++) {
+                x -= costs[k];
+                if (x <= 0 && costs[k] > 0) { li = k; break; }
+              }
+              if (li < 0) continue;
+              const n = lineLen(li);
+              const a0 = Math.floor(rand() * n);
+              const len = 2 + Math.floor(rand() * rand() * 14);
+              const before = total;
+              const flipped: number[] = [];
+              for (let i = a0; i < Math.min(n, a0 + len); i++) {
+                const pos = posOf(li, i);
+                if (fixed[pos]) continue;
+                applyFlip(Math.floor(pos / C), pos % C);
+                flipped.push(pos);
+                steps++;
+                ctx.nodes++;
+              }
+              if (flipped.length === 0) continue;
+              const delta = total - before;
+              if (delta > 0 && rand() >= Math.exp(-delta / T)) {
+                for (const pos of flipped) {
+                  applyFlip(Math.floor(pos / C), pos % C);
+                  steps++;
+                  ctx.nodes++;
+                }
+              }
+            } else {
+              const pos = Math.floor(rand() * assign.length);
+              if (fixed[pos]) continue;
+              const r = Math.floor(pos / C);
+              const c = pos % C;
+              if (costs[r] === 0 && costs[R + c] === 0 && rand() < 0.8) continue;
+              const delta = flipDelta(r, c);
+              steps++;
+              ctx.nodes++;
+              if (delta <= 0 || rand() < Math.exp(-delta / T)) applyFlip(r, c);
+            }
+            if (total < bestTotal) {
+              bestTotal = total;
+              bestAssign = new Uint8Array(assign);
+              sinceImp = 0;
+            } else {
+              sinceImp++;
+            }
+            if (sinceImp >= 6000 && total > 0) {
+              assign.set(bestAssign);
+              rebuildAll6();
+              sinceImp = 0;
+            }
+          }
+          if (total === 0) {
+            bestTotal = 0;
+            bestAssign = new Uint8Array(assign);
+            const g = new Uint8Array(R * C);
+            for (let i = 0; i < R * C; i++) g[i] = bestAssign[i] === 1 ? FILLED : EMPTY;
+            solvedGrid = g;
+          }
+          fixed.set(savedFixed2);
+        }
+        if (bestTotal === 0) {
+          const g = new Uint8Array(R * C);
+          for (let i = 0; i < R * C; i++) g[i] = bestAssign[i] === 1 ? FILLED : EMPTY;
+          solvedGrid = g;
+        }
+      }
+      if (!solvedGrid && bestTotal > 0 && bestTotal <= 160 && steps < polishEnd) {
+        assign.set(bestAssign);
+        rebuildAll6();
+        const lineOrder: number[] = [];
+        for (let li = 0; li < totalLines; li++) lineOrder.push(li);
+        lineOrder.sort((a, b) => costs[b] - costs[a] || a - b);
+        for (const k of [6, 12, 20, 32, 48]) {
+          if (steps >= polishEnd || solvedGrid) break;
+          const freeSet = new Set(lineOrder.slice(0, k));
+          const grid = new Uint8Array(R * C);
+          for (let pos = 0; pos < R * C; pos++) {
+            grid[pos] = bestAssign[pos] === 1 ? FILLED : EMPTY;
+          }
+          for (const li of freeSet) {
+            const n = lineLen(li);
+            for (let i = 0; i < n; i++) {
+              const pos = posOf(li, i);
+              if (!fixed[pos]) grid[pos] = UNKNOWN;
+            }
+          }
+          const cap = Math.min(3000 + k * 150, Math.max(500, polishEnd - steps));
+          const savedBudget = ctx.nodeBudget;
+          const startNodes = ctx.nodes;
+          ctx.nodeBudget = startNodes + cap;
+          ctx.attempt = salt + restarts6 * 7 + k;
+          const res = search(ctx, grid, allSeeds(ctx));
+          ctx.nodeBudget = savedBudget;
+          steps += ctx.nodes - startNodes;
+          if (res) {
+            solvedGrid = res;
+            break;
+          }
+        }
+      }
+      // Cross-restart consensus: cells every restart agreed on are
+      // very likely correct; fix them and let DFS close the rest.
+      if (!solvedGrid && voteN >= 3 && steps < Math.floor(stepBudget * 0.85)) {
+        for (const slack of [0, 1, 2]) {
+          if (solvedGrid || steps >= stepBudget) break;
+          const grid = new Uint8Array(R * C);
+          for (let pos = 0; pos < R * C; pos++) {
+            if (fixed[pos]) {
+              grid[pos] = rootGrid[pos];
+            } else if (votes1[pos] >= voteN - slack) {
+              grid[pos] = FILLED;
+            } else if (votes1[pos] <= slack) {
+              grid[pos] = EMPTY;
+            } else {
+              grid[pos] = UNKNOWN;
+            }
+          }
+          if (R * C - countDetermined(grid) > R * C * 0.45) continue;
+          if (countDetermined(grid) === R * C) {
+            solvedGrid = grid;
+            break;
+          }
+          const cap = Math.min(8000, Math.max(500, stepBudget - steps));
+          const savedBudget = ctx.nodeBudget;
+          const startNodes = ctx.nodes;
+          ctx.nodeBudget = startNodes + cap;
+          ctx.attempt = salt + restarts6 * 13 + slack;
+          const res = search(ctx, grid, allSeeds(ctx));
+          ctx.nodeBudget = savedBudget;
+          steps += ctx.nodes - startNodes;
+          if (res) solvedGrid = res;
+        }
+      }
+      if (solvedGrid) break;
+      if (restarts6 > 40) break;
+    }
+    if (solvedGrid) {
+      for (let i = 0; i < R * C; i++) assign[i] = solvedGrid[i] === FILLED ? 1 : 0;
+      total = 0;
+      for (let li = 0; li < totalLines; li++) {
+        buildTables(li);
+        total += costs[li];
+      }
+      bestTotal = total;
+      bestAssign = new Uint8Array(assign);
+    } else {
+      assign.set(bestAssign);
+      total = 0;
+      for (let li = 0; li < totalLines; li++) {
+        buildTables(li);
+        total += costs[li];
+      }
+    }
+  }
+
+  // ---- Mode 9: seeded endgame ----
+  // From a low-cost seed assignment: flip-DFS (exact flip-combination
+  // search), LS descent with kicks, and free-set exact DFS, looping
+  // while the cost keeps dropping.
+  if (mode === 9) {
+    const rebuildAll9 = (): void => {
+      total = 0;
+      for (let li = 0; li < totalLines; li++) {
+        buildTables(li);
+        total += costs[li];
+      }
+    };
+    const flipDfs9 = (stepCap: number): boolean => {
+      assign.set(bestAssign);
+      rebuildAll9();
+      const startTotal = total;
+      let calls = 0;
+      const lineVer = new Int32Array(totalLines);
+      const candCache: { ver: number; flips: { pos: number; d: number }[] }[] = [];
+      for (let li = 0; li < totalLines; li++) candCache.push({ ver: -1, flips: [] });
+      const getCands = (li: number): { pos: number; d: number }[] => {
+        const cache = candCache[li];
+        if (cache.ver === lineVer[li]) return cache.flips;
+        const flips: { pos: number; d: number }[] = [];
+        const n = lineLen(li);
+        for (let i = 0; i < n; i++) {
+          const pos = posOf(li, i);
+          if (fixed[pos]) continue;
+          const v = 1 - assign[pos];
+          const d = flipDelta(Math.floor(pos / C), pos % C);
+          if (d <= 2) flips.push({ pos, d });
+        }
+        flips.sort((a, b) => a.d - b.d || a.pos - b.pos);
+        cache.ver = lineVer[li];
+        cache.flips = flips;
+        return flips;
+      };
+      const flippedSet = new Set<number>();
+      const rec = (depth: number): boolean => {
+        if (total === 0) return true;
+        if (depth >= 16 || steps >= stepCap || calls > 80000) return false;
+        calls++;
+        steps += 3;
+        ctx.nodes += 3;
+        let pickLi = -1;
+        let pickFlips: { pos: number; d: number }[] = [];
+        for (let li = 0; li < totalLines; li++) {
+          if (costs[li] <= 0) continue;
+          const flips = getCands(li).filter((f) => !flippedSet.has(f.pos));
+          if (flips.length === 0) continue;
+          if (pickLi < 0 || flips.length < pickFlips.length) {
+            pickLi = li;
+            pickFlips = flips;
+            if (flips.length <= 2) break;
+          }
+        }
+        if (pickLi < 0) return false;
+        for (const fl of pickFlips) {
+          const r = Math.floor(fl.pos / C);
+          const c = fl.pos % C;
+          applyFlip(r, c);
+          lineVer[r]++;
+          lineVer[R + c]++;
+          flippedSet.add(fl.pos);
+          if (total <= startTotal + 6 && rec(depth + 1)) return true;
+          flippedSet.delete(fl.pos);
+          applyFlip(r, c);
+          lineVer[r]++;
+          lineVer[R + c]++;
+          if (steps >= stepCap || calls > 80000) return false;
+        }
+        return false;
+      };
+      if (rec(0)) {
+        bestTotal = 0;
+        bestAssign = new Uint8Array(assign);
+        return true;
+      }
+      return false;
+    };
+    const descent9 = (stepCap: number): void => {
+      assign.set(bestAssign);
+      rebuildAll9();
+      let stagnate = 0;
+      let kicks = 0;
+      while (total > 0 && steps < stepCap && kicks <= 8) {
+        let bestPos = -1;
+        let bestDelta = Infinity;
+        let ties = 0;
+        for (let li = 0; li < totalLines; li++) {
+          if (costs[li] <= 0) continue;
+          const n = lineLen(li);
+          for (let i = 0; i < n; i++) {
+            const pos = posOf(li, i);
+            if (fixed[pos]) continue;
+            const d = flipDelta(Math.floor(pos / C), pos % C);
+            if (d < bestDelta) {
+              bestDelta = d;
+              bestPos = pos;
+              ties = 1;
+            } else if (d === bestDelta) {
+              ties++;
+              if (rand() < 1 / ties) bestPos = pos;
+            }
+          }
+        }
+        steps++;
+        ctx.nodes++;
+        if (bestPos >= 0 && bestDelta < 0) {
+          applyFlip(Math.floor(bestPos / C), bestPos % C);
+        } else {
+          let worstLi = -1;
+          let worstCost = 0;
+          for (let li = 0; li < totalLines; li++) {
+            if (costs[li] > worstCost) {
+              worstCost = costs[li];
+              worstLi = li;
+            }
+          }
+          if (worstLi < 0) break;
+          repairLine(worstLi, 0.25);
+          steps += 8;
+          ctx.nodes += 8;
+        }
+        if (total < bestTotal) {
+          bestTotal = total;
+          bestAssign = new Uint8Array(assign);
+          stagnate = 0;
+        } else {
+          stagnate++;
+        }
+        if (stagnate >= 600 && total > 0) {
+          kicks++;
+          stagnate = 0;
+          assign.set(bestAssign);
+          rebuildAll9();
+          for (let r = 0; r < R; r++) if (costs[r] > 0) { repairLine(r, 1.1); steps += 8; ctx.nodes += 8; }
+          for (let c = 0; c < C; c++) if (costs[R + c] > 0) { repairLine(R + c, 1.1); steps += 8; ctx.nodes += 8; }
+          const flips = 3 + Math.floor(rand() * 8);
+          for (let f = 0; f < flips; f++) {
+            const pos = Math.floor(rand() * assign.length);
+            if (!fixed[pos]) applyFlip(Math.floor(pos / C), pos % C);
+          }
+          if (total < bestTotal) {
+            bestTotal = total;
+            bestAssign = new Uint8Array(assign);
+          }
+        }
+      }
+      if (total === 0) {
+        bestTotal = 0;
+        bestAssign = new Uint8Array(assign);
+      }
+    };
+    let prevBest = bestTotal;
+    while (bestTotal > 0 && steps < stepBudget) {
+      if (flipDfs9(Math.min(stepBudget, steps + 40000))) break;
+      descent9(Math.min(stepBudget, steps + 8000));
+      if (bestTotal === 0) break;
+      if (bestTotal >= prevBest) {
+        // Rectangle endgame: free the rectangle spanning violated
+        // lines and their candidate perpendicular lines; exact DFS
+        // with growing margins. More constrained than freeing whole
+        // lines, so DFS closes patches line-freeing cannot.
+        assign.set(bestAssign);
+        rebuildAll9();
+        const candRows = new Set<number>();
+        const candCols = new Set<number>();
+        for (let li = 0; li < totalLines; li++) {
+          if (costs[li] <= 0) continue;
+          const n = lineLen(li);
+          for (let i = 0; i < n; i++) {
+            const pos = posOf(li, i);
+            if (fixed[pos]) continue;
+            const v = 1 - assign[pos];
+            const fc = forcedCost(li, i, v);
+            if (fc <= costs[li]) {
+              if (li < R) candCols.add(i);
+              else candRows.add(i);
+            }
+          }
+          if (li < R) candRows.add(li);
+          else candCols.add(li - R);
+        }
+        if (candRows.size > 0 && candCols.size > 0) {
+          const rMin0 = Math.min(...candRows);
+          const rMax0 = Math.max(...candRows);
+          const cMin0 = Math.min(...candCols);
+          const cMax0 = Math.max(...candCols);
+          let rectSolved = false;
+          for (const margin of [3, 7, 12, 20, 30]) {
+            if (steps >= stepBudget) break;
+            const r0 = Math.max(0, rMin0 - margin);
+            const r1 = Math.min(R - 1, rMax0 + margin);
+            const c0 = Math.max(0, cMin0 - margin);
+            const c1 = Math.min(C - 1, cMax0 + margin);
+            const grid = new Uint8Array(R * C);
+            for (let pos = 0; pos < R * C; pos++) {
+              grid[pos] = bestAssign[pos] === 1 ? FILLED : EMPTY;
+            }
+            for (let r = r0; r <= r1; r++) {
+              for (let c = c0; c <= c1; c++) {
+                const pos = r * C + c;
+                if (!fixed[pos]) grid[pos] = UNKNOWN;
+              }
+            }
+            const cap = Math.min(35000, Math.max(500, stepBudget - steps));
+            const startNodes = ctx.nodes;
+            const out14 = localSearch(ctx, p, rootGrid, cap, salt + margin, 14, undefined, undefined, grid);
+            steps += ctx.nodes - startNodes;
+            const res = out14.grid;
+            if (res) {
+              for (let r = 0; r < R; r++) {
+                for (let c = 0; c < C; c++) assign[r * C + c] = res[r][c] === "#" ? 1 : 0;
+              }
+              rebuildAll9();
+              bestTotal = total;
+              bestAssign = new Uint8Array(assign);
+              rectSolved = true;
+              break;
+            }
+          }
+          if (rectSolved) break;
+        }
+        // Conflict-driven free-set DFS: free the violated lines, then
+        // repeatedly free whichever line propagation proves infeasible
+        // (or the tightest fixed lines after an unsat DFS), until the
+        // exact DFS closes the grid.
+        assign.set(bestAssign);
+        rebuildAll9();
+        const freeSet = new Set<number>();
+        for (let li = 0; li < totalLines; li++) if (costs[li] > 0) freeSet.add(li);
+        let solved9 = false;
+        for (let iter = 0; iter < 28 && steps < stepBudget; iter++) {
+          const grid = new Uint8Array(R * C);
+          for (let pos = 0; pos < R * C; pos++) {
+            grid[pos] = bestAssign[pos] === 1 ? FILLED : EMPTY;
+          }
+          for (const li of freeSet) {
+            const n = lineLen(li);
+            for (let i = 0; i < n; i++) {
+              const pos = posOf(li, i);
+              if (!fixed[pos]) grid[pos] = UNKNOWN;
+            }
+          }
+          const g2 = new Uint8Array(grid);
+          const okProp = propagate(ctx, g2, allSeeds(ctx));
+          steps += 60;
+          ctx.nodes += 60;
+          if (okProp) {
+            if (countDetermined(g2) === R * C) {
+              for (let i = 0; i < R * C; i++) assign[i] = g2[i] === FILLED ? 1 : 0;
+              rebuildAll9();
+              bestTotal = total;
+              bestAssign = new Uint8Array(assign);
+              solved9 = true;
+              break;
+            }
+            const cap = Math.min(45000, Math.max(500, stepBudget - steps));
+            const savedBudget = ctx.nodeBudget;
+            const startNodes = ctx.nodes;
+            ctx.nodeBudget = startNodes + cap;
+            ctx.attempt = salt + iter * 3;
+            const res = search(ctx, g2, allSeeds(ctx));
+            ctx.nodeBudget = savedBudget;
+            steps += ctx.nodes - startNodes;
+            if (res) {
+              for (let i = 0; i < R * C; i++) assign[i] = res[i] === FILLED ? 1 : 0;
+              rebuildAll9();
+              bestTotal = total;
+              bestAssign = new Uint8Array(assign);
+              solved9 = true;
+              break;
+            }
+            if (ctx.nodes - startNodes >= cap) break; // DFS timeout: give up
+            // Unsat: free the tightest fixed lines (fewest placements).
+            const tight: { li: number; count: number }[] = [];
+            for (let li = 0; li < totalLines; li++) {
+              if (freeSet.has(li)) continue;
+              const entry = analyzeLineCached(ctx, g2, li);
+              if (entry && entry.count >= 2) tight.push({ li, count: entry.count });
+            }
+            tight.sort((a, b) => a.count - b.count || a.li - b.li);
+            if (tight.length === 0) break;
+            for (const t of tight.slice(0, 4)) freeSet.add(t.li);
+          } else {
+            // Find a line propagation proves infeasible/conflicting.
+            let badLi = -1;
+            for (let li = 0; li < totalLines; li++) {
+              const entry = analyzeLineCached(ctx, g2, li);
+              if (!entry || entry.count <= 0) {
+                badLi = li;
+                break;
+              }
+              const isRow = li < R;
+              const n = lineLen(li);
+              let conflict = false;
+              for (let i = 0; i < n; i++) {
+                const pos = posOf(li, i);
+                if (g2[pos] !== UNKNOWN && entry.line[i] !== g2[pos]) {
+                  conflict = true;
+                  break;
+                }
+              }
+              if (conflict) {
+                badLi = li;
+                break;
+              }
+            }
+            if (badLi < 0) break;
+            if (!freeSet.has(badLi)) {
+              freeSet.add(badLi);
+            } else {
+              // Free line infeasible through fixed perpendicular cells:
+              // free its tightest perpendicular lines.
+              const isRow = badLi < R;
+              const n = lineLen(badLi);
+              const perps: { li: number; count: number }[] = [];
+              const seenPerp = new Set<number>();
+              for (let i = 0; i < n; i++) {
+                const pos = posOf(badLi, i);
+                if (g2[pos] === UNKNOWN) continue;
+                const perp = isRow ? R + i : i;
+                if (freeSet.has(perp) || seenPerp.has(perp)) continue;
+                seenPerp.add(perp);
+                const entry = analyzeLineCached(ctx, g2, perp);
+                perps.push({ li: perp, count: entry ? entry.count : 0 });
+              }
+              perps.sort((a, b) => a.count - b.count || a.li - b.li);
+              if (perps.length === 0) break;
+              for (const t of perps.slice(0, 4)) freeSet.add(t.li);
+            }
+          }
+        }
+        if (solved9) break;
+        break;
+      }
+      prevBest = bestTotal;
+    }
+    if (bestTotal === 0) {
+      assign.set(bestAssign);
+      rebuildAll9();
+      total = 0;
+    }
+  }
+
+  // ---- Mode 11: soft (reinforced) BP decimation ----
+  // Cells accumulate a prior logit toward their BP belief (odds x6
+  // per round for the most biased cells); strong accumulated evidence
+  // hard-fixes a cell. Unlike hard decimation, early mistakes stay
+  // overturnable while evidence is still weak.
+  if (mode === 11) {
+    usePrior = true;
+    const rebuildAll11 = (): void => {
+      total = 0;
+      for (let li = 0; li < totalLines; li++) {
+        buildTables(li);
+        total += costs[li];
+      }
+    };
+    interface HardDecision {
+      snapshot: Uint8Array;
+      logitSnapshot: Float64Array;
+      firstPos: number;
+      firstVal: number;
+      flipped: boolean;
+    }
+    let solved11: Uint8Array | null = null;
+    let restart11 = 0;
+    const HARD_L = Math.log(4000);
+    const STEP_L = Math.log(3.5);
+    while (!solved11 && steps < stepBudget) {
+      restart11++;
+      bpFixed.set(effRoot);
+      if (seedLogits && restart11 === 1) priorLogit.set(seedLogits);
+      else priorLogit.fill(0);
+      const noiseAmp = 0.02 + (restart11 % 4) * 0.02;
+      for (let i = 0; i < R * C; i++) {
+        const noise = (rand() - 0.5) * noiseAmp;
+        rowMsg[i] = 0.5 + noise;
+        colMsg[i] = 0.5 - noise;
+      }
+      lineDirty.fill(1);
+      bpLimit = Math.min(stepBudget, steps + Math.max(30000, Math.floor(stepBudget * 0.7)));
+      const stack: HardDecision[] = [];
+      let contradiction = false;
+      let guard = 0;
+      while (!solved11 && steps < bpLimit) {
+        guard++;
+        if (guard > 6000) break;
+        if (contradiction) {
+          let restored = false;
+          while (stack.length > 0) {
+            const d = stack[stack.length - 1];
+            if (!d.flipped) {
+              d.flipped = true;
+              const beforeFlip = new Uint8Array(bpFixed);
+              bpFixed.set(d.snapshot);
+              priorLogit.set(d.logitSnapshot);
+              bpFixed[d.firstPos] = d.firstVal === FILLED ? EMPTY : FILLED;
+              priorLogit[d.firstPos] = d.firstVal === FILLED ? -HARD_L : HARD_L;
+              if (propagate(ctx, bpFixed, allSeeds(ctx))) restored = true;
+              markDirtyFromChanges(beforeFlip);
+              lineDirty[Math.floor(d.firstPos / C)] = 1;
+              lineDirty[R + (d.firstPos % C)] = 1;
+              break;
+            }
+            stack.pop();
+          }
+          contradiction = false;
+          if (!restored) {
+            if (stack.length === 0) break;
+            continue;
+          }
+          if (countDetermined(bpFixed) === R * C) {
+            solved11 = new Uint8Array(bpFixed);
+            break;
+          }
+          continue;
+        }
+        if (!runBp()) {
+          contradiction = true;
+          continue;
+        }
+        let unknownCount = 0;
+        const cand: { pos: number; bias: number }[] = [];
+        for (let pos = 0; pos < R * C; pos++) {
+          if (bpFixed[pos] !== UNKNOWN) continue;
+          unknownCount++;
+          const a = rowMsg[pos] * colMsg[pos] * Math.exp(priorLogit[pos]);
+          const b = (1 - rowMsg[pos]) * (1 - colMsg[pos]);
+          const bel = a + b === 0 ? 0.5 : a / (a + b);
+          belief[pos] = bel;
+          cand.push({ pos, bias: Math.abs(bel - 0.5) });
+        }
+        if (unknownCount === 0) {
+          solved11 = new Uint8Array(bpFixed);
+          break;
+        }
+        cand.sort((x, y) => y.bias - x.bias || x.pos - y.pos);
+        // Exact finish when few cells remain.
+        if (unknownCount <= 90 || unknownCount < R * C * 0.3) {
+          const cap = Math.min(25000, Math.max(2000, stepBudget - steps));
+          const savedBudget = ctx.nodeBudget;
+          const startNodes = ctx.nodes;
+          ctx.nodeBudget = startNodes + cap;
+          ctx.attempt = salt + stack.length;
+          const res = search(ctx, new Uint8Array(bpFixed), allSeeds(ctx));
+          ctx.nodeBudget = savedBudget;
+          steps += ctx.nodes - startNodes;
+          if (res) {
+            solved11 = res;
+            break;
+          }
+          if (ctx.nodes - startNodes < cap) {
+            contradiction = true;
+            continue;
+          }
+        }
+        // Reinforce the most biased cells; hard-fix saturated ones.
+        const batch = Math.min(cand.length, 4);
+        const snapshot = new Uint8Array(bpFixed);
+        const logitSnapshot = new Float64Array(priorLogit);
+        let firstPos = -1;
+        let firstVal = 0;
+        let hardFixed = 0;
+        for (let bi = 0; bi < batch; bi++) {
+          const cd = cand[bi];
+          const sign = belief[cd.pos] > 0.5 ? 1 : -1;
+          priorLogit[cd.pos] += sign * STEP_L;
+          lineDirty[Math.floor(cd.pos / C)] = 1;
+          lineDirty[R + (cd.pos % C)] = 1;
+          if (Math.abs(priorLogit[cd.pos]) >= HARD_L && bpFixed[cd.pos] === UNKNOWN) {
+            const v = priorLogit[cd.pos] > 0 ? FILLED : EMPTY;
+            bpFixed[cd.pos] = v;
+            if (firstPos < 0) {
+              firstPos = cd.pos;
+              firstVal = v;
+            }
+            hardFixed++;
+          }
+        }
+        if (hardFixed > 0) {
+          stack.push({ snapshot, logitSnapshot, firstPos, firstVal, flipped: false });
+          if (!propagate(ctx, bpFixed, allSeeds(ctx))) {
+            contradiction = true;
+            continue;
+          }
+          if (countDetermined(bpFixed) === R * C) {
+            solved11 = new Uint8Array(bpFixed);
+            break;
+          }
+          markDirtyFromChanges(snapshot);
+        }
+      }
+      if (solved11) break;
+      // Fallback assignment from beliefs for best tracking.
+      for (let pos = 0; pos < R * C; pos++) {
+        if (bpFixed[pos] !== UNKNOWN) {
+          assign[pos] = bpFixed[pos] === FILLED ? 1 : 0;
+        } else {
+          const a = rowMsg[pos] * colMsg[pos] * Math.exp(priorLogit[pos]);
+          const b = (1 - rowMsg[pos]) * (1 - colMsg[pos]);
+          assign[pos] = a >= b ? 1 : 0;
+        }
+      }
+      rebuildAll11();
+      for (let sweep = 0; sweep < 3 && total > 0; sweep++) {
+        for (let r = 0; r < R; r++) if (costs[r] > 0) repairLine(r, 0.1);
+        for (let c = 0; c < C; c++) if (costs[R + c] > 0) repairLine(R + c, 0.1);
+      }
+      if (total < bestTotal) {
+        bestTotal = total;
+        bestAssign = new Uint8Array(assign);
+      }
+      if (restart11 > 20) break;
+    }
+    usePrior = false;
+    if (solved11) {
+      for (let i = 0; i < R * C; i++) assign[i] = solved11[i] === FILLED ? 1 : 0;
+      rebuildAll11();
+      bestTotal = total;
+      bestAssign = new Uint8Array(assign);
+    } else {
+      assign.set(bestAssign);
+      rebuildAll11();
+    }
+  }
+
   while (mode === 0 && total > 0 && steps < stepBudget) {
     steps++;
     ctx.nodes++;
@@ -1345,12 +2812,34 @@ export function solve(p: Puzzle, nodeBudget: number, salt = 0): SolveResult {
     }
   };
   let lsBest: LsOutcome | null = null;
-  const runLs = (steps: number, lsSalt: number): Uint8Array | null => {
+  const lsAssigns: Uint8Array[] = [];
+  const runLs = (
+    steps: number,
+    lsSalt: number,
+    lsMode = 0,
+    seed?: Uint8Array,
+    logits?: Float64Array,
+    base?: Uint8Array,
+  ): Uint8Array | null => {
     if (steps <= 0) return null;
-    const out = localSearch(ctx, p, root, steps, lsSalt);
+    const out = localSearch(ctx, p, root, steps, lsSalt, lsMode, seed, logits, base);
     if (out.bestCost < bestCost) bestCost = out.bestCost;
     if (!lsBest || out.bestCost < lsBest.bestCost) lsBest = out;
+    if (out.bestCost < 200) lsAssigns.push(new Uint8Array(out.bestAssign));
     return out.grid;
+  };
+  // Consensus prior logits from collected LS/BP assignments: cells
+  // every run agreed on get a strong prior, disagreements stay neutral.
+  const consensusLogits = (): Float64Array | undefined => {
+    if (lsAssigns.length < 2) return undefined;
+    const logits = new Float64Array(ctx.R * ctx.C);
+    for (let pos = 0; pos < logits.length; pos++) {
+      let ones = 0;
+      for (const a of lsAssigns) if (a[pos] === 1) ones++;
+      if (ones === lsAssigns.length) logits[pos] = 2.5;
+      else if (ones === 0) logits[pos] = -2.5;
+    }
+    return logits;
   };
   // LNS: fix the cells local search is most confident about (zero-cost
   // row and column in its best assignment) and let DFS solve the rest
@@ -1389,29 +2878,72 @@ export function solve(p: Puzzle, nodeBudget: number, salt = 0): SolveResult {
     return null;
   };
 
+  // Endgame: seeded flip-DFS / descent / free-set DFS (mode 9) from
+  // the best assignment so far, when its cost is low.
+  const runEndgame = (): Uint8Array | null => {
+    if (!lsBest || lsBest.bestCost === 0 || lsBest.bestCost > 40) return null;
+    const remaining = nodeBudget - ctx.nodes;
+    if (remaining <= 500) return null;
+    const out9 = runLs(Math.floor(remaining * 0.55), salt + 900, 9, new Uint8Array(lsBest.bestAssign));
+    if (out9) return out9;
+    // Consensus-fixed BP: fix cells every collected assignment agreed
+    // on, let BP solve the rest (data-driven complement).
+    if (lsAssigns.length >= 2) {
+      const grid = new Uint8Array(ctx.R * ctx.C);
+      for (let pos = 0; pos < grid.length; pos++) {
+        let ones = 0;
+        for (const a of lsAssigns) if (a[pos] === 1) ones++;
+        grid[pos] =
+          ones === lsAssigns.length ? FILLED : ones === 0 ? EMPTY : UNKNOWN;
+      }
+      const out14 = runLs(nodeBudget - ctx.nodes, salt + 1200, 14, undefined, undefined, grid);
+      if (out14) return out14;
+    }
+    return runLs(nodeBudget - ctx.nodes, salt + 1500, 9, new Uint8Array(lsBest.bestAssign));
+  };
+
   if (large) {
-    // Large random boards: a bounded DFS first (some cascade-solve),
-    // then local search (the only phase that scales there), a second
-    // DFS angle, and a fresh local-search exploration with the rest.
-    const dfs0 = runDfs(Math.min(nodeBudget, 12000));
-    if (dfs0) return solvedOut(dfs0);
-    const ls1 = runLs(Math.floor(nodeBudget * 0.45), salt);
-    if (ls1) return solvedOut(ls1);
-    const lnsCap = Math.min(nodeBudget, ctx.nodes + Math.floor(nodeBudget * 0.3));
+    // Large random boards: BP-guided decimation first (it cracks the
+    // near-phase-transition boards LS cannot), then a bounded DFS,
+    // LNS from the best assignment so far, and weighted SA with rest.
+    const bp = runLs(Math.floor(nodeBudget * 0.35), salt, 6);
+    if (bp) return solvedOut(bp);
+    const eg1 = runEndgame();
+    if (eg1) return solvedOut(eg1);
+    const bp2 = runLs(Math.floor(nodeBudget * 0.2), salt + 500, 6);
+    if (bp2) return solvedOut(bp2);
+    const eg2 = runEndgame();
+    if (eg2) return solvedOut(eg2);
+    const soft = runLs(
+      Math.floor(nodeBudget * 0.22),
+      salt + 300,
+      11,
+      undefined,
+      consensusLogits(),
+    );
+    if (soft) return solvedOut(soft);
+    const eg3 = runEndgame();
+    if (eg3) return solvedOut(eg3);
+    const lnsCap = Math.min(nodeBudget, ctx.nodes + Math.floor(nodeBudget * 0.08));
     const lns = runLns(lnsCap);
     if (lns) return solvedOut(lns);
-    const dfsCap = Math.min(nodeBudget, ctx.nodes + Math.floor(nodeBudget * 0.15));
-    const dfs = runDfs(dfsCap);
-    if (dfs) return solvedOut(dfs);
-    const ls2 = runLs(nodeBudget - ctx.nodes, salt + 1000);
-    if (ls2) return solvedOut(ls2);
+    const bp3 = runLs(nodeBudget - ctx.nodes, salt + 900, 6);
+    if (bp3) return solvedOut(bp3);
   } else {
     // Small/mid boards: DFS wins fast on structured puzzles; local
     // search covers loose many-solution ones; DFS finishes.
     const dfs1 = runDfs(Math.floor(nodeBudget * 0.3));
     if (dfs1) return solvedOut(dfs1);
-    const ls = runLs(Math.floor(nodeBudget * 0.35), salt);
+    if (area > 900) {
+      const bp = runLs(Math.floor(nodeBudget * 0.4), salt + 77, 6);
+      if (bp) return solvedOut(bp);
+      const eg0 = runEndgame();
+      if (eg0) return solvedOut(eg0);
+    }
+    const ls = runLs(Math.floor(nodeBudget * 0.2), salt);
     if (ls) return solvedOut(ls);
+    const eg = runEndgame();
+    if (eg) return solvedOut(eg);
     const lnsCap = Math.min(nodeBudget, ctx.nodes + Math.floor(nodeBudget * 0.2));
     const lns = runLns(lnsCap);
     if (lns) return solvedOut(lns);
@@ -1485,7 +3017,7 @@ export function solveAll(puzzles: Puzzle[], totalNodeBudget: number): SolveResul
   const results: SolveResult[] = new Array(puzzles.length);
   let remaining = totalNodeBudget;
   const capFor = (area: number): number =>
-    area <= 900 ? 20000 : area <= 2100 ? 80000 : 75000;
+    area <= 900 ? 20000 : area <= 2100 ? 85000 : 80000;
   for (const i of order) {
     if (remaining <= 0) break;
     const grant = Math.min(remaining, capFor(areas[i]));
@@ -1503,7 +3035,7 @@ export function solveAll(puzzles: Puzzle[], totalNodeBudget: number): SolveResul
         results[a].bestCost - results[b].bestCost || areas[a] - areas[b] || a - b,
     );
     const i = unsolved[0];
-    const grant = Math.min(remaining, 50000);
+    const grant = Math.min(remaining, results[i].bestCost <= 10 ? 50000 : 30000);
     salt++;
     const res = solve(puzzles[i], grant, salt);
     remaining -= res.nodes;
@@ -1520,4 +3052,27 @@ export function solveAll(puzzles: Puzzle[], totalNodeBudget: number): SolveResul
   return results;
 }
 
-export const DEFAULT_TOTAL_NODE_BUDGET = 300_000;
+export const DEFAULT_TOTAL_NODE_BUDGET = 290000;
+
+// Experiment harness (expB only): run localSearch directly with a mode.
+export function lsExperiment(
+  p: Puzzle,
+  stepBudget: number,
+  salt: number,
+  mode: number,
+): SolveResult {
+  const ctx = makeCtx(p, stepBudget);
+  ctx.attempt = salt;
+  const root = new Uint8Array(ctx.R * ctx.C);
+  if (!propagate(ctx, root, allSeeds(ctx))) {
+    return { grid: null, solved: false, nodes: ctx.nodes, lineSolves: ctx.lineSolves, bestCost: Number.MAX_SAFE_INTEGER };
+  }
+  const out = localSearch(ctx, p, root, stepBudget, salt, mode);
+  return {
+    grid: out.grid ? gridToStrings(ctx, out.grid) : null,
+    solved: out.grid !== null,
+    nodes: ctx.nodes,
+    lineSolves: ctx.lineSolves,
+    bestCost: out.bestCost,
+  };
+}

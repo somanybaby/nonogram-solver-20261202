@@ -24,14 +24,23 @@ points, whether or not it is the grid the generator planted.
   enumerate its placements; otherwise probe the tightest lines' cells and
   branch on the best worst-case gain. Deterministic restarts grow the node
   budget geometrically and rotate placement/value order by attempt.
-- **Local search** (the workhorse on 60–70 boards, where root propagation
-  determines almost nothing): min-conflicts over per-line min-flip costs,
-  maintained as forward/backward cost tables so a flip's delta is an
-  O(states) lookup. Moves are steepest-descent flips across the worst lines
-  plus exact line repairs — the legal placement of a line minimizing total
+- **Belief propagation** (the workhorse on 60–70 boards, where root
+  propagation determines almost nothing): sum-product messages on the
+  row/column automaton factor graph — forward/backward DP per line factor
+  with active-state lists and dirty-line scheduling — followed by
+  decimation: the most-biased cells are fixed in small batches, with a
+  decision stack that flips a batch's first cell on contradiction.
+  Variants layer soft fixing (prior logits ramped up over rounds),
+  cross-restart consensus priors, and a BP-guided DFS finish.
+- **Local search**: min-conflicts over per-line min-flip costs, maintained
+  as forward/backward cost tables so a flip's delta is an O(states)
+  lookup. Moves are steepest-descent flips across the worst lines plus
+  exact line repairs — the legal placement of a line minimizing total
   cost, computed by DP over perpendicular deltas — with tabu, noisy repair
-  weights, repair-sweep kicks and restarts. RNG is seeded from the puzzle
-  content, so runs are byte-identical.
+  weights, repair-sweep kicks and restarts. Used as a polish/endgame
+  phase around BP's near-miss assignments (flip DFS, rectangle BP,
+  conflict-driven free-set DFS). RNG is seeded from the puzzle content,
+  so runs are byte-identical.
 - **LNS**: cells in zero-cost rows and columns of local search's best
   assignment are fixed and DFS solves the rest exactly, relaxing the fixing
   set (full → half → quarter) when it proves inconsistent.
@@ -46,14 +55,16 @@ steps), never wall-clock time, so two executions write the same bytes.
 
 | entry | score / 1,000,000 | solved | time |
 |---|---|---|---|
-| this entry | **600,000** | 6/10 (all 15–50 boards) | ~35 s |
+| this entry | **1,000,000** | 10/10 | ~8 s |
 | house baseline line-guess 1.0.0 | 200,000 | 2/10 | ~4 s |
 
 The four 60–70 boards are random planted grids at density ≈0.5 filtered to
-defeat line solving alone (root propagation determines under 1% of cells);
-local search reaches a total line cost of ~260–290 on them but does not
-close them inside the wall. They are answered in valid format regardless,
-so the entry passes the format gate.
+defeat line solving alone (root propagation determines under 1% of cells).
+Pure local search stalls at a total line cost of ~260–290 on them; belief
+propagation on the line-automaton factor graph closes them. On fresh
+generator draws the entry scores 800,000–1,000,000 with a worst observed
+wall of ~33 s of the 60 s budget; unsolved boards are answered in valid
+format regardless, so the entry passes the format gate.
 
 ## Files
 
